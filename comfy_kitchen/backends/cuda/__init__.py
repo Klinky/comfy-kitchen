@@ -103,24 +103,28 @@ from comfy_kitchen.backends.eager.quantization import DTYPE_TO_CODE  # noqa: E40
 from comfy_kitchen.float_utils import roundup  # noqa: E402
 
 _CUBLASLT_AVAILABLE = _EXT_AVAILABLE and getattr(_C, "HAS_CUBLASLT", False)
-_cublas_workspace: torch.Tensor | None = None
+_cublas_workspace: dict[int, torch.Tensor] = {}
 
 
-def get_cublas_workspace_size_bytes() -> int:
+def get_cublas_workspace_size_bytes(device_index: int) -> int:
     """Return 32 MiB if using hopper, 4 MiB for all other architectures."""
-    if torch.cuda.get_device_properties(torch.cuda.current_device()).major >= 9:
+    if torch.cuda.get_device_properties(device_index).major >= 9:
         return 33_554_432
     return 4_194_304
 
 
-def get_cublas_workspace() -> torch.Tensor:
+def get_cublas_workspace(device: torch.device) -> torch.Tensor:
     """Returns workspace for cublas."""
-    global _cublas_workspace
-    if _cublas_workspace is None:
-        _cublas_workspace = torch.empty(
-            get_cublas_workspace_size_bytes(), dtype=torch.uint8, device="cuda"
+    idx = device.index
+    if idx is None:
+        raise ValueError(f"Expected CUDA device with explicit index, got {device}")
+
+    ws = _cublas_workspace.get(idx)
+    if ws is None or ws.device.index != idx:
+        _cublas_workspace[idx] = torch.empty(
+            get_cublas_workspace_size_bytes(idx), dtype=torch.uint8, device=device
         )
-    return _cublas_workspace
+    return _cublas_workspace[idx]
 
 
 def _wrap_for_dlpack(tensor: torch.Tensor):
@@ -136,56 +140,75 @@ def _wrap_for_dlpack(tensor: torch.Tensor):
     return tensor.__dlpack__(stream=-1)
 
 
+@contextlib.contextmanager
+def _device_guard_for(*tensors: torch.Tensor):
+    cuda_idxs = [t.device.index for t in tensors if torch.is_tensor(t) and t.is_cuda]
+    if not cuda_idxs:
+        yield
+        return
+
+    idx0 = cuda_idxs[0]
+    if idx0 is None:
+        raise RuntimeError("Expected CUDA tensors with explicit device index")
+    if any(i != idx0 for i in cuda_idxs):
+        raise RuntimeError(
+            f"comfy_kitchen cuda backend requires all inputs on same CUDA device, got {cuda_idxs}"
+        )
+
+    with torch.cuda.device(idx0):
+        yield
+
+
 def quantize_per_tensor_fp8(
     x: torch.Tensor, scale: torch.Tensor, output_type: torch.dtype = torch.float8_e4m3fn
 ) -> torch.Tensor:
-    input_dtype_code = DTYPE_TO_CODE[x.dtype]
-    output_dtype_code = DTYPE_TO_CODE[output_type]
+    with _device_guard_for(x, scale):
+        input_dtype_code = DTYPE_TO_CODE[x.dtype]
+        output_dtype_code = DTYPE_TO_CODE[output_type]
 
-    if not x.is_contiguous():
-        x = x.contiguous()
+        if not x.is_contiguous():
+            x = x.contiguous()
 
-    result_uint8 = torch.empty(x.shape, dtype=torch.uint8, device=x.device)
+        result_uint8 = torch.empty(x.shape, dtype=torch.uint8, device=x.device)
 
-    numel = x.numel()
-    stream_ptr = torch.cuda.current_stream(x.device).cuda_stream
-    _C.quantize_per_tensor_fp8(
-        _wrap_for_dlpack(x),
-        _wrap_for_dlpack(scale),
-        _wrap_for_dlpack(result_uint8),
-        input_dtype_code,
-        output_dtype_code,
-        numel,
-        stream_ptr,
-    )
+        numel = x.numel()
+        stream_ptr = torch.cuda.current_stream(x.device).cuda_stream
+        _C.quantize_per_tensor_fp8(
+            _wrap_for_dlpack(x),
+            _wrap_for_dlpack(scale),
+            _wrap_for_dlpack(result_uint8),
+            input_dtype_code,
+            output_dtype_code,
+            numel,
+            stream_ptr,
+        )
 
-    return result_uint8.view(output_type)
-
+        return result_uint8.view(output_type)
 
 def dequantize_per_tensor_fp8(
     x: torch.Tensor, scale: torch.Tensor, output_type: torch.dtype = torch.bfloat16
 ) -> torch.Tensor:
-    assert scale.numel() == 1, "Scale must be a scalar tensor"
+    with _device_guard_for(x, scale):
+        assert scale.numel() == 1, "Scale must be a scalar tensor"
 
-    input_dtype_code = DTYPE_TO_CODE[x.dtype]
-    output_dtype_code = DTYPE_TO_CODE[output_type]
+        input_dtype_code = DTYPE_TO_CODE[x.dtype]
+        output_dtype_code = DTYPE_TO_CODE[output_type]
 
-    result = torch.empty(x.shape, dtype=output_type, device=x.device)
-    numel = x.numel()
-    stream_ptr = torch.cuda.current_stream(x.device).cuda_stream
+        result = torch.empty(x.shape, dtype=output_type, device=x.device)
+        numel = x.numel()
+        stream_ptr = torch.cuda.current_stream(x.device).cuda_stream
 
-    _C.dequantize_per_tensor_fp8(
-        _wrap_for_dlpack(x.view(torch.uint8)),
-        _wrap_for_dlpack(scale),
-        _wrap_for_dlpack(result),
-        input_dtype_code,
-        output_dtype_code,
-        numel,
-        stream_ptr,
-    )
+        _C.dequantize_per_tensor_fp8(
+            _wrap_for_dlpack(x.view(torch.uint8)),
+            _wrap_for_dlpack(scale),
+            _wrap_for_dlpack(result),
+            input_dtype_code,
+            output_dtype_code,
+            numel,
+            stream_ptr,
+        )
 
-    return result
-
+        return result
 
 def quantize_nvfp4(
     x: torch.Tensor,
@@ -193,50 +216,50 @@ def quantize_nvfp4(
     epsilon: float = 0.0,
     pad_16x: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    # CUDA backend: uses cuBLAS tiled layout for block scales
-    assert x.is_contiguous(), "Input tensor must be contiguous"
+    with _device_guard_for(x, per_tensor_scale):
+        # CUDA backend: uses cuBLAS tiled layout for block scales
+        assert x.is_contiguous(), "Input tensor must be contiguous"
 
-    orig_rows, orig_cols = x.shape
-    if pad_16x:
-        num_rows = roundup(orig_rows, 16)
-        num_cols = roundup(orig_cols, 16)
-    else:
-        num_rows, num_cols = orig_rows, orig_cols
-        assert num_rows % 16 == 0, f"num_rows must be divisible by 16, got {num_rows}"
-        assert num_cols % 16 == 0, f"num_cols must be divisible by 16, got {num_cols}"
+        orig_rows, orig_cols = x.shape
+        if pad_16x:
+            num_rows = roundup(orig_rows, 16)
+            num_cols = roundup(orig_cols, 16)
+        else:
+            num_rows, num_cols = orig_rows, orig_cols
+            assert num_rows % 16 == 0, f"num_rows must be divisible by 16, got {num_rows}"
+            assert num_cols % 16 == 0, f"num_cols must be divisible by 16, got {num_cols}"
 
-    # Allocate output tensors
-    # FP4: 2 values per uint8, so output is half the column size
-    qx = torch.empty((num_rows, num_cols // 2), device=x.device, dtype=torch.uint8, memory_format=torch.contiguous_format)
+        # Allocate output tensors
+        # FP4: 2 values per uint8, so output is half the column size
+        qx = torch.empty((num_rows, num_cols // 2), device=x.device, dtype=torch.uint8, memory_format=torch.contiguous_format)
 
-    # Block scales: cuBLAS tiled layout
-    # One scale per 16-element block, with tiling pattern
-    # Allocate as uint8 for DLPack compatibility (nanobind doesn't handle float8 well)
-    # Initialize to zero to avoid garbage in padded regions
-    scale_rows = roundup(num_rows, 128)
-    scale_cols = roundup(num_cols // 16, 4)
-    sx_uint8 = torch.zeros((scale_rows, scale_cols), device=x.device, dtype=torch.uint8)
+        # Block scales: cuBLAS tiled layout
+        # One scale per 16-element block, with tiling pattern
+        # Allocate as uint8 for DLPack compatibility (nanobind doesn't handle float8 well)
+        # Initialize to zero to avoid garbage in padded regions
+        scale_rows = roundup(num_rows, 128)
+        scale_cols = roundup(num_cols // 16, 4)
+        sx_uint8 = torch.zeros((scale_rows, scale_cols), device=x.device, dtype=torch.uint8)
 
-    # Reshape scalar to 1D for nanobind compatibility
-    if per_tensor_scale.dim() == 0:
-        per_tensor_scale = per_tensor_scale.reshape(1)
+        # Reshape scalar to 1D for nanobind compatibility
+        if per_tensor_scale.dim() == 0:
+            per_tensor_scale = per_tensor_scale.reshape(1)
 
-    stream_ptr = torch.cuda.current_stream(x.device).cuda_stream
-    _C.quantize_nvfp4(
-        _wrap_for_dlpack(x),
-        _wrap_for_dlpack(per_tensor_scale),
-        _wrap_for_dlpack(qx),
-        _wrap_for_dlpack(sx_uint8),
-        epsilon,
-        pad_16x,
-        stream_ptr,
-    )
+        stream_ptr = torch.cuda.current_stream(x.device).cuda_stream
+        _C.quantize_nvfp4(
+            _wrap_for_dlpack(x),
+            _wrap_for_dlpack(per_tensor_scale),
+            _wrap_for_dlpack(qx),
+            _wrap_for_dlpack(sx_uint8),
+            epsilon,
+            pad_16x,
+            stream_ptr,
+        )
 
-    # View uint8 scales as float8_e4m3fn before returning
-    sx = sx_uint8.view(torch.float8_e4m3fn)
+        # View uint8 scales as float8_e4m3fn before returning
+        sx = sx_uint8.view(torch.float8_e4m3fn)
 
-    return qx, sx
-
+        return qx, sx
 
 def dequantize_nvfp4(
     qx: torch.Tensor,
@@ -244,68 +267,68 @@ def dequantize_nvfp4(
     block_scales: torch.Tensor,
     output_type: torch.dtype = torch.bfloat16,
 ) -> torch.Tensor:
-    assert qx.is_contiguous(), "Input tensor must be contiguous"
+    with _device_guard_for(qx, per_tensor_scale, block_scales):
+        assert qx.is_contiguous(), "Input tensor must be contiguous"
 
-    num_rows, num_cols_packed = qx.shape
-    num_cols = num_cols_packed * 2  # Each uint8 contains 2 FP4 values
+        num_rows, num_cols_packed = qx.shape
+        num_cols = num_cols_packed * 2  # Each uint8 contains 2 FP4 values
 
-    output = torch.empty((num_rows, num_cols), device=qx.device, dtype=output_type)
+        output = torch.empty((num_rows, num_cols), device=qx.device, dtype=output_type)
 
-    # Reshape scalar to 1D for nanobind compatibility
-    if per_tensor_scale.dim() == 0:
-        per_tensor_scale = per_tensor_scale.reshape(1)
+        # Reshape scalar to 1D for nanobind compatibility
+        if per_tensor_scale.dim() == 0:
+            per_tensor_scale = per_tensor_scale.reshape(1)
 
-    block_scales_uint8 = block_scales.view(torch.uint8)
-    output_dtype_code = DTYPE_TO_CODE[output_type]
-    stream_ptr = torch.cuda.current_stream(qx.device).cuda_stream
+        block_scales_uint8 = block_scales.view(torch.uint8)
+        output_dtype_code = DTYPE_TO_CODE[output_type]
+        stream_ptr = torch.cuda.current_stream(qx.device).cuda_stream
 
-    _C.dequantize_nvfp4(
-        _wrap_for_dlpack(qx),
-        _wrap_for_dlpack(per_tensor_scale),
-        _wrap_for_dlpack(block_scales_uint8),
-        _wrap_for_dlpack(output),
-        output_dtype_code,
-        stream_ptr,
-    )
+        _C.dequantize_nvfp4(
+            _wrap_for_dlpack(qx),
+            _wrap_for_dlpack(per_tensor_scale),
+            _wrap_for_dlpack(block_scales_uint8),
+            _wrap_for_dlpack(output),
+            output_dtype_code,
+            stream_ptr,
+        )
 
-    return output
-
+        return output
 
 def quantize_mxfp8(
     x: torch.Tensor,
     pad_32x: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    assert x.is_contiguous(), "Input tensor must be contiguous"
+    with _device_guard_for(x):
+        assert x.is_contiguous(), "Input tensor must be contiguous"
 
-    orig_rows, orig_cols = x.shape
-    if pad_32x:
-        num_rows = roundup(orig_rows, 32)
-        num_cols = roundup(orig_cols, 32)
-    else:
-        num_rows, num_cols = orig_rows, orig_cols
-        assert num_rows % 32 == 0, f"num_rows must be divisible by 32, got {num_rows}"
-        assert num_cols % 32 == 0, f"num_cols must be divisible by 32, got {num_cols}"
+        orig_rows, orig_cols = x.shape
+        if pad_32x:
+            num_rows = roundup(orig_rows, 32)
+            num_cols = roundup(orig_cols, 32)
+        else:
+            num_rows, num_cols = orig_rows, orig_cols
+            assert num_rows % 32 == 0, f"num_rows must be divisible by 32, got {num_rows}"
+            assert num_cols % 32 == 0, f"num_cols must be divisible by 32, got {num_cols}"
 
-    qx = torch.empty((num_rows, num_cols), device=x.device, dtype=torch.float8_e4m3fn, memory_format=torch.contiguous_format)
+        qx = torch.empty((num_rows, num_cols), device=x.device, dtype=torch.float8_e4m3fn, memory_format=torch.contiguous_format)
 
-    scale_rows = roundup(num_rows, 128)
-    scale_cols = roundup(num_cols // 32, 4)
-    sx_uint8 = torch.zeros((scale_rows, scale_cols), device=x.device, dtype=torch.uint8)
+        scale_rows = roundup(num_rows, 128)
+        scale_cols = roundup(num_cols // 32, 4)
+        sx_uint8 = torch.zeros((scale_rows, scale_cols), device=x.device, dtype=torch.uint8)
 
-    stream_ptr = torch.cuda.current_stream(x.device).cuda_stream
-    _C.quantize_mxfp8(
-        _wrap_for_dlpack(x),
-        _wrap_for_dlpack(qx),
-        _wrap_for_dlpack(sx_uint8),
-        pad_32x,
-        stream_ptr,
-    )
+        stream_ptr = torch.cuda.current_stream(x.device).cuda_stream
+        _C.quantize_mxfp8(
+            _wrap_for_dlpack(x),
+            _wrap_for_dlpack(qx),
+            _wrap_for_dlpack(sx_uint8),
+            pad_32x,
+            stream_ptr,
+        )
 
-    # View uint8 scales as float8_e8m0fnu before returning
-    sx = sx_uint8.view(torch.float8_e8m0fnu)
+        # View uint8 scales as float8_e8m0fnu before returning
+        sx = sx_uint8.view(torch.float8_e8m0fnu)
 
-    return qx, sx
-
+        return qx, sx
 
 def scaled_mm_nvfp4(
     a: torch.Tensor,
@@ -324,165 +347,165 @@ def scaled_mm_nvfp4(
     accumulate: bool = False
     block_length: int = 16
 
-    # Convert Parameters to Tensors for nanobind compatibility (do this early)
-    if isinstance(tensor_scale_a, torch.nn.Parameter):
-        tensor_scale_a = tensor_scale_a.data
-    if isinstance(tensor_scale_b, torch.nn.Parameter):
-        tensor_scale_b = tensor_scale_b.data
-
-    if alpha is None:
-        alpha = tensor_scale_a * tensor_scale_b
-    elif isinstance(alpha, torch.nn.Parameter):
-        alpha = alpha.data
-
-    # Ensure alpha is float32 and 1D with shape [1] for nanobind compatibility
-    if alpha.dtype != torch.float32:
-        alpha = alpha.to(torch.float32)
-    if alpha.dim() == 0:
-        alpha = alpha.reshape(1)
-
-    # Convert remaining Parameters to Tensors for nanobind compatibility
+    # Convert Parameters to Tensors for nanobind compatibility.
     if isinstance(a, torch.nn.Parameter):
         a = a.data
     if isinstance(b, torch.nn.Parameter):
         b = b.data
+    if isinstance(tensor_scale_a, torch.nn.Parameter):
+        tensor_scale_a = tensor_scale_a.data
+    if isinstance(tensor_scale_b, torch.nn.Parameter):
+        tensor_scale_b = tensor_scale_b.data
     if isinstance(block_scale_a, torch.nn.Parameter):
         block_scale_a = block_scale_a.data
     if isinstance(block_scale_b, torch.nn.Parameter):
         block_scale_b = block_scale_b.data
+    if isinstance(alpha, torch.nn.Parameter):
+        alpha = alpha.data
+    if isinstance(bias, torch.nn.Parameter):
+        bias = bias.data
 
-    m, k_a = a.shape
-    n, k_b = b.shape
-    assert k_a == k_b, "Matrix dimensions do not match"
+    guard_tensors = [a, b, tensor_scale_a, tensor_scale_b, block_scale_a, block_scale_b]
+    if alpha is not None:
+        guard_tensors.append(alpha)
+    if bias is not None:
+        guard_tensors.append(bias)
 
-    # k is the number of FP4 elements in a row of a and b
-    k = 2 * k_a  # 2 FP4 in 1 uint8 container
+    with _device_guard_for(*guard_tensors):
+        if alpha is None:
+            alpha = tensor_scale_a * tensor_scale_b
 
-    out = torch.empty(m, n, dtype=out_dtype, device=a.device)
+        # Ensure alpha is float32 and 1D with shape [1] for nanobind compatibility.
+        if alpha.dtype != torch.float32:
+            alpha = alpha.to(torch.float32)
+        if alpha.dim() == 0:
+            alpha = alpha.reshape(1)
 
-    # N must be aligned for cuBLAS (K alignment covered by constraint DivisibleBy(16))
-    assert n % 8 == 0, "B tensor must have 8 alignment in N dimension"
+        m, k_a = a.shape
+        n, k_b = b.shape
+        assert k_a == k_b, "Matrix dimensions do not match"
 
-    # Check scale layout
-    assert block_scale_a.dtype == block_scale_b.dtype, "A and B scale dtype must match"
+        # k is the number of FP4 elements in a row of a and b.
+        k = 2 * k_a  # 2 FP4 in 1 uint8 container
 
-    if block_scale_a.dtype == torch.float8_e8m0fnu:
-        # MXFP4: scales are E8M0, and stored in torch.uint8
-        assert block_length == 32, "MXFP4 only supports block length 32"
-        raise ValueError("MXFP4 is not supported yet for cuBLAS in CUDA 12.9")
-    elif block_scale_a.dtype == torch.float8_e4m3fn:
-        # NVFP4: scales are E4M3, and stored in torch.float8_e4m3fn
-        assert block_length == 16, "NVFP4 only supports block length 16"
-        assert alpha is not None, "alpha must be provided for NVFP4"
-        assert alpha.dtype == torch.float32, "alpha must be float32"
-        assert alpha.numel() == 1, "alpha must be a scalar"
-    else:
-        raise ValueError(f"Unsupported scale dtype: {block_scale_a.dtype}")
+        out = torch.empty(m, n, dtype=out_dtype, device=a.device)
 
-    roundup_m = roundup(m, 128)
-    roundup_n = roundup(n, 128)
-    # k is multiple of 32, so k / block_length is integer,
-    roundup_sk = roundup(k // block_length, 4)
+        # N must be aligned for cuBLAS (K alignment covered by constraint DivisibleBy(16)).
+        assert n % 8 == 0, "B tensor must have 8 alignment in N dimension"
 
-    assert block_scale_a.dim() == 2, "Invalid A scale shape"
-    assert block_scale_a.size() == (roundup_m, roundup_sk), "Invalid A scale shape"
+        # Check scale layout.
+        assert block_scale_a.dtype == block_scale_b.dtype, "A and B scale dtype must match"
 
-    assert block_scale_b.dim() == 2, "Invalid B scale shape"
-    assert block_scale_b.size() == (roundup_n, roundup_sk), "Invalid B scale shape"
+        if block_scale_a.dtype == torch.float8_e8m0fnu:
+            # MXFP4: scales are E8M0, and stored in torch.uint8.
+            assert block_length == 32, "MXFP4 only supports block length 32"
+            raise ValueError("MXFP4 is not supported yet for cuBLAS in CUDA 12.9")
+        elif block_scale_a.dtype == torch.float8_e4m3fn:
+            # NVFP4: scales are E4M3, and stored in torch.float8_e4m3fn.
+            assert block_length == 16, "NVFP4 only supports block length 16"
+            assert alpha is not None, "alpha must be provided for NVFP4"
+            assert alpha.dtype == torch.float32, "alpha must be float32"
+            assert alpha.numel() == 1, "alpha must be a scalar"
+        else:
+            raise ValueError(f"Unsupported scale dtype: {block_scale_a.dtype}")
 
-    if bias is None:
-        bias = torch.Tensor()
-    else:
-        assert bias.dtype in (
-            torch.float16,
-            torch.bfloat16,
-        ), "Only fp16 and bfloat16 bias are supported."
+        roundup_m = roundup(m, 128)
+        roundup_n = roundup(n, 128)
+        # k is multiple of 32, so k / block_length is integer.
+        roundup_sk = roundup(k // block_length, 4)
 
-    # NVFP4/MXFP4 in sm100 supports TN layout only
-    _transa, _transb = True, False
+        assert block_scale_a.dim() == 2, "Invalid A scale shape"
+        assert block_scale_a.size() == (roundup_m, roundup_sk), "Invalid A scale shape"
 
-    # View float8 scales as uint8 for passing to C++
-    block_scale_b_uint8 = block_scale_b.view(torch.uint8)
-    block_scale_a_uint8 = block_scale_a.view(torch.uint8)
+        assert block_scale_b.dim() == 2, "Invalid B scale shape"
+        assert block_scale_b.size() == (roundup_n, roundup_sk), "Invalid B scale shape"
 
-    out_dtype_code = DTYPE_TO_CODE[out_dtype]
+        if bias is not None:
+            assert bias.dtype in (
+                torch.float16,
+                torch.bfloat16,
+            ), "Only fp16 and bfloat16 bias are supported."
 
-    stream_ptr = torch.cuda.current_stream(a.device).cuda_stream
+        # NVFP4/MXFP4 in sm100 supports TN layout only.
+        _transa, _transb = True, False
 
-    # Handle empty bias
-    if bias is None or bias.numel() == 0:
-        bias = torch.empty(0, device=a.device, dtype=torch.float16)
-    else:
-        # Convert Parameter to Tensor for nanobind compatibility
-        if isinstance(bias, torch.nn.Parameter):
-            bias = bias.data
+        # View float8 scales as uint8 for passing to C++.
+        block_scale_b_uint8 = block_scale_b.view(torch.uint8)
+        block_scale_a_uint8 = block_scale_a.view(torch.uint8)
 
-    _C.cublas_gemm_blockwise_fp4(
-        _wrap_for_dlpack(b),
-        _wrap_for_dlpack(block_scale_b_uint8),
-        _wrap_for_dlpack(a),
-        _wrap_for_dlpack(block_scale_a_uint8),
-        _wrap_for_dlpack(out),
-        out_dtype_code,
-        _wrap_for_dlpack(bias),
-        _wrap_for_dlpack(get_cublas_workspace()),
-        accumulate,
-        _wrap_for_dlpack(alpha),
-        stream_ptr,
-    )
+        out_dtype_code = DTYPE_TO_CODE[out_dtype]
 
-    return out
+        stream_ptr = torch.cuda.current_stream(a.device).cuda_stream
 
+        # Handle empty bias.
+        if bias is None or bias.numel() == 0:
+            bias = torch.empty(0, device=a.device, dtype=torch.float16)
+
+        _C.cublas_gemm_blockwise_fp4(
+            _wrap_for_dlpack(b),
+            _wrap_for_dlpack(block_scale_b_uint8),
+            _wrap_for_dlpack(a),
+            _wrap_for_dlpack(block_scale_a_uint8),
+            _wrap_for_dlpack(out),
+            out_dtype_code,
+            _wrap_for_dlpack(bias),
+            _wrap_for_dlpack(get_cublas_workspace(a.device)),
+            accumulate,
+            _wrap_for_dlpack(alpha),
+            stream_ptr,
+        )
+
+        return out
 
 def apply_rope1(x: torch.Tensor, freqs_cis: torch.Tensor) -> torch.Tensor:
-    if not x.is_contiguous():
-        x = x.contiguous()
-    if not freqs_cis.is_contiguous():
-        freqs_cis = freqs_cis.contiguous()
+    with _device_guard_for(x, freqs_cis):
+        if not x.is_contiguous():
+            x = x.contiguous()
+        if not freqs_cis.is_contiguous():
+            freqs_cis = freqs_cis.contiguous()
 
-    x_out = torch.empty_like(x)
-    stream_ptr = torch.cuda.current_stream(x.device).cuda_stream
+        x_out = torch.empty_like(x)
+        stream_ptr = torch.cuda.current_stream(x.device).cuda_stream
 
-    _C.apply_rope(
-        _wrap_for_dlpack(x),
-        _wrap_for_dlpack(freqs_cis),
-        _wrap_for_dlpack(x_out),
-        None,  # xk
-        None,  # xk_out
-        stream_ptr,
-    )
+        _C.apply_rope(
+            _wrap_for_dlpack(x),
+            _wrap_for_dlpack(freqs_cis),
+            _wrap_for_dlpack(x_out),
+            None,  # xk
+            None,  # xk_out
+            stream_ptr,
+        )
 
-    return x_out
-
+        return x_out
 
 def apply_rope(
     xq: torch.Tensor, xk: torch.Tensor, freqs_cis: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    if xq.shape != xk.shape:  # TODO: fix cuda apply_rope to not need this?
-        return apply_rope1(xq, freqs_cis), apply_rope1(xk, freqs_cis)
+    with _device_guard_for(xq, xk, freqs_cis):
+        if xq.shape != xk.shape:  # TODO: fix cuda apply_rope to not need this?
+            return apply_rope1(xq, freqs_cis), apply_rope1(xk, freqs_cis)
 
-    if not xq.is_contiguous():
-        xq = xq.contiguous()
-    if not xk.is_contiguous():
-        xk = xk.contiguous()
-    if not freqs_cis.is_contiguous():
-        freqs_cis = freqs_cis.contiguous()
+        if not xq.is_contiguous():
+            xq = xq.contiguous()
+        if not xk.is_contiguous():
+            xk = xk.contiguous()
+        if not freqs_cis.is_contiguous():
+            freqs_cis = freqs_cis.contiguous()
 
-    xq_out = torch.empty_like(xq)
-    xk_out = torch.empty_like(xk)
-    stream_ptr = torch.cuda.current_stream(xq.device).cuda_stream
+        xq_out = torch.empty_like(xq)
+        xk_out = torch.empty_like(xk)
+        stream_ptr = torch.cuda.current_stream(xq.device).cuda_stream
 
-    _C.apply_rope(
-        _wrap_for_dlpack(xq),
-        _wrap_for_dlpack(freqs_cis),
-        _wrap_for_dlpack(xq_out),
-        _wrap_for_dlpack(xk),
-        _wrap_for_dlpack(xk_out),
-        stream_ptr,
-    )
+        _C.apply_rope(
+            _wrap_for_dlpack(xq),
+            _wrap_for_dlpack(freqs_cis),
+            _wrap_for_dlpack(xq_out),
+            _wrap_for_dlpack(xk),
+            _wrap_for_dlpack(xk_out),
+            stream_ptr,
+        )
 
-    return xq_out, xk_out
-
+        return xq_out, xk_out
 
 def _build_constraints() -> dict:
     from comfy_kitchen.constraints import (
